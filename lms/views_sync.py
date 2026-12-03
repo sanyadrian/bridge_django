@@ -51,6 +51,26 @@ def verify_signature_multi_auth(data, signature):
     return None
 
 
+def company_slug(company_name):
+    """
+    Sanitize company name to the slug used inside Bridge subdomains.
+    Example: "Essex Terminal Railway Inc." -> "essexterminalrailway"
+    """
+    if not company_name:
+        return None
+    domain = company_name.lower()
+    domain = re.sub(
+        r'\b(inc|llc|corp|corporation|ltd|limited|company|co)\b\.?',
+        '',
+        domain,
+    )
+    domain = re.sub(r'[^a-z0-9]+', '', domain)
+    domain = domain.strip()
+    if not domain:
+        domain = hashlib.md5(company_name.encode()).hexdigest()[:12]
+    return domain
+
+
 def generate_subaccount_domain(company_name, prefix='ohsi', root_subdomain='safetynow'):
     """
     Generate a Bridge subaccount subdomain from company name.
@@ -64,23 +84,9 @@ def generate_subaccount_domain(company_name, prefix='ohsi', root_subdomain='safe
     Returns:
         Subdomain string (e.g., "ohsi-adrianov-safetynow")
     """
-    if not company_name:
-        return None
-    
-    # Convert to lowercase and remove special characters
-    domain = company_name.lower()
-    # Replace spaces and special chars with nothing
-    domain = re.sub(r'[^a-z0-9]+', '', domain)
-    # Remove common suffixes
-    domain = re.sub(r'\b(inc|llc|corp|corporation|ltd|limited|company|co)\b', '', domain)
-    domain = domain.strip()
-    
-    # Ensure it's not empty
+    domain = company_slug(company_name)
     if not domain:
-        # Fallback: use hash of company name
-        domain = hashlib.md5(company_name.encode()).hexdigest()[:12]
-    
-    # Bridge subdomains format: ohsi-companyname-safetynow
+        return None
     return f"{prefix}-{domain}-{root_subdomain}"
 
 
@@ -90,6 +96,153 @@ def bridge_subaccount_url(bridge_subaccount_id):
     if not subdomain:
         return ''
     return f'https://{subdomain}.bridgeapp.com/'
+
+
+def _subdomain_matches_company_slug(subdomain, slug):
+    """True if subdomain (any prefix / manual) contains the company slug."""
+    if not subdomain or not slug:
+        return False
+    compact = re.sub(r'[^a-z0-9]', '', (subdomain or '').lower())
+    return slug in compact
+
+
+def _name_matches_company(name, company_name, slug):
+    if not name:
+        return False
+    n = re.sub(r'[^a-z0-9]', '', (name or '').lower())
+    if slug and slug in n:
+        return True
+    c = re.sub(r'[^a-z0-9]', '', (company_name or '').lower())
+    return bool(c) and c in n
+
+
+def find_existing_subaccount_for_company(bridge_api, company_name, preferred_prefix='ohsi', email=None):
+    """
+    Reuse one Bridge subaccount per company across OHSI/HRI/ILT (and manual creates).
+
+    Lookup order:
+      1) This user's OHSAccount.bridge_subaccount_id
+      2) Any OHSAccount with same company_name (or slug in subdomain)
+      3) Exact prefixed subdomain candidates (preferred + ohsi/hri/ilt)
+      4) Bridge search by company name / slug (covers manual names like etr-safetynow)
+
+    Returns:
+        (subdomain, subaccount_dict) or (None, None)
+    """
+    slug = company_slug(company_name)
+    company_name = (company_name or '').strip()
+
+    # 1) Existing mapping for this email
+    if email:
+        try:
+            acct = OHSAccount.objects.filter(user_email__iexact=email).exclude(
+                bridge_subaccount_id__isnull=True
+            ).exclude(bridge_subaccount_id='').order_by('id').first()
+            if acct and acct.bridge_subaccount_id:
+                sub = bridge_api.get_subaccount(acct.bridge_subaccount_id)
+                if sub:
+                    logger.info(
+                        f"Reusing subaccount from user OHSAccount: {acct.bridge_subaccount_id} ({email})"
+                    )
+                    return acct.bridge_subaccount_id, sub
+        except Exception as e:
+            logger.warning(f"Email OHSAccount lookup failed: {e}")
+
+    # 2) Any Django account already mapped for this company
+    if company_name:
+        try:
+            qs = OHSAccount.objects.exclude(
+                bridge_subaccount_id__isnull=True
+            ).exclude(bridge_subaccount_id='')
+            acct = qs.filter(company_name__iexact=company_name).order_by('id').first()
+            if not acct and slug:
+                acct = qs.filter(bridge_subaccount_id__icontains=slug).order_by('id').first()
+            if acct and acct.bridge_subaccount_id:
+                sub = bridge_api.get_subaccount(acct.bridge_subaccount_id)
+                if sub:
+                    logger.info(
+                        f"Reusing subaccount from company OHSAccount: {acct.bridge_subaccount_id} "
+                        f"(company={company_name})"
+                    )
+                    return acct.bridge_subaccount_id, sub
+        except Exception as e:
+            logger.warning(f"Company OHSAccount lookup failed: {e}")
+
+    # 3) Exact candidate subdomains for known prefixes
+    prefixes = []
+    for p in [preferred_prefix, 'ohsi', 'hri', 'ilt']:
+        if p and p not in prefixes:
+            prefixes.append(p)
+    if slug:
+        for p in prefixes:
+            candidate = f"{p}-{slug}-safetynow"
+            sub = bridge_api.get_subaccount(candidate)
+            if sub:
+                logger.info(f"Reusing existing prefixed subaccount: {candidate}")
+                return candidate, sub
+
+    # 4) Bridge search (manual Tony-style names, older accounts, etc.)
+    search_terms = []
+    if company_name:
+        search_terms.append(company_name)
+        # First meaningful word often used for short manual subdomains (etr, etc.)
+        words = re.findall(r'[a-z0-9]+', company_name.lower())
+        if words:
+            search_terms.append(words[0])
+    if slug:
+        search_terms.append(slug[:20])
+        search_terms.append(slug)
+
+    seen_terms = set()
+    seen_subs = set()
+    matches = []
+    for term in search_terms:
+        if not term or term in seen_terms:
+            continue
+        seen_terms.add(term)
+        for s in bridge_api.search_subaccounts(term, limit=50):
+            sub_dom = (s.get('subdomain') or '').strip()
+            if not sub_dom or sub_dom in seen_subs:
+                continue
+            name = s.get('name') or ''
+            if _subdomain_matches_company_slug(sub_dom, slug) or _name_matches_company(
+                name, company_name, slug
+            ):
+                seen_subs.add(sub_dom)
+                matches.append(s)
+
+    if matches:
+        # Prefer: strong company-name match, then oldest (manual Tony accounts often first),
+        # then oauth2, then preferred/auto prefix. Avoid always beating manual short
+        # subdomains (etr-safetynow) with later hri-/ilt- clones.
+        def _score(s):
+            sub_dom = (s.get('subdomain') or '').lower()
+            name = s.get('name') or ''
+            score = 0
+            if _name_matches_company(name, company_name, slug):
+                score += 200
+            if _subdomain_matches_company_slug(sub_dom, slug):
+                score += 80
+            auth = s.get('auth') or {}
+            if (auth.get('subprovider') or '').lower() == 'oauth2':
+                score += 20
+            if preferred_prefix and sub_dom.startswith(f'{preferred_prefix}-'):
+                score += 10
+            elif sub_dom.startswith(('ohsi-', 'hri-', 'ilt-')):
+                score += 5
+            created = s.get('created_at') or '9999-99-99'
+            return (-score, created)
+
+        matches.sort(key=_score)
+        best = matches[0]
+        sub_dom = best.get('subdomain')
+        logger.info(
+            f"Reusing Bridge search match for company '{company_name}': {sub_dom} "
+            f"(from {len(matches)} candidate(s))"
+        )
+        return sub_dom, best
+
+    return None, None
 
 
 @csrf_exempt
@@ -152,38 +305,52 @@ def sync_user_to_bridge(request):
         except ValueError as e:
             return JsonResponse({'error': f'Bridge API configuration error: {str(e)}'}, status=500)
         
-        # Determine subaccount subdomain
-        # First, check if we already have a mapping in OHSAccount (by email)
+        # Determine subaccount subdomain — reuse one company account across OHSI/HRI/ILT
         account = None
         try:
             account = OHSAccount.objects.get(user_email=email)
-            bridge_subaccount_id = account.bridge_subaccount_id
         except OHSAccount.DoesNotExist:
-            # No existing account - need to create subaccount
+            account = None
+
+        bridge_subaccount_id = (account.bridge_subaccount_id if account else '') or ''
+        subaccount = None
+        subaccount_created = False
+        sso_needs_config = False
+
+        if bridge_subaccount_id:
+            try:
+                subaccount = bridge_api.get_subaccount(bridge_subaccount_id)
+            except BridgeAPIError as e:
+                return JsonResponse({
+                    'error': f'Failed to check Bridge subaccount: {str(e)}'
+                }, status=500)
+
+        if not subaccount:
             if not company_name:
                 return JsonResponse({
                     'error': 'Company name required for new subaccount creation'
                 }, status=400)
-            
-            # Generate subaccount subdomain from company name with prefix
-            bridge_subaccount_id = generate_subaccount_domain(company_name, prefix=prefix, root_subdomain='safetynow')
-        
-        # Check if subaccount exists in Bridge, create if not
-        subaccount = None
-        subaccount_created = False
-        sso_needs_config = False
-        try:
-            subaccount = bridge_api.get_subaccount(bridge_subaccount_id)
-            
-            if not subaccount:
-                # Subaccount doesn't exist - create it
-                if not company_name:
+
+            reused_id, reused_sub = find_existing_subaccount_for_company(
+                bridge_api,
+                company_name=company_name,
+                preferred_prefix=prefix,
+                email=email,
+            )
+            if reused_id and reused_sub:
+                bridge_subaccount_id = reused_id
+                subaccount = reused_sub
+                sso_needs_config = True
+                logger.info(f"✓ Reusing existing company subaccount: {bridge_subaccount_id}")
+            else:
+                bridge_subaccount_id = generate_subaccount_domain(
+                    company_name, prefix=prefix, root_subdomain='safetynow'
+                )
+                if not bridge_subaccount_id:
                     return JsonResponse({
-                        'error': 'Company name required for subaccount creation'
+                        'error': 'Failed to generate subaccount domain from company name'
                     }, status=400)
-                
                 try:
-                    # Create subaccount name with prefix: "{prefix} - {Company Name}"
                     subaccount_name = f"{prefix.upper()} - {company_name}"
                     subaccount = bridge_api.create_subaccount(
                         subdomain=bridge_subaccount_id,
@@ -193,25 +360,18 @@ def sync_user_to_bridge(request):
                     sso_needs_config = True
                     logger.info(f"✓ New subaccount created: {bridge_subaccount_id}")
                 except BridgeSubaccountExists:
-                    # It was created between check and create - get it again
-                    logger.info(f"Subaccount {bridge_subaccount_id} was created concurrently, fetching it...")
+                    logger.info(
+                        f"Subaccount {bridge_subaccount_id} already exists — reusing (no -N suffix)"
+                    )
                     subaccount = bridge_api.get_subaccount(bridge_subaccount_id)
-                    if subaccount:
-                        # Subaccount exists now, check if SSO is configured
-                        sso_needs_config = True
+                    sso_needs_config = True
                 except BridgeAPIError as e:
                     return JsonResponse({
                         'error': f'Failed to create Bridge subaccount: {str(e)}'
                     }, status=500)
-            else:
-                # Subaccount exists - check if SSO needs to be configured
-                logger.info(f"Subaccount {bridge_subaccount_id} already exists")
-                # Always try to configure SSO (in case it wasn't configured before)
-                sso_needs_config = True
-        except BridgeAPIError as e:
-            return JsonResponse({
-                'error': f'Failed to check Bridge subaccount: {str(e)}'
-            }, status=500)
+        else:
+            logger.info(f"Subaccount {bridge_subaccount_id} already exists")
+            sso_needs_config = True
         
         # Configure SSO if needed (for new subaccounts or if not configured)
         if sso_needs_config and subaccount:
@@ -632,61 +792,63 @@ def create_bridge_subaccount(request):
             logger.error(f"✗ Bridge API configuration error: {str(e)}")
             return JsonResponse({'error': f'Bridge API configuration error: {str(e)}'}, status=500)
         
-        # Generate base subaccount domain: {prefix}-{company}-safetynow
-        logger.info("Step 7: Generating subaccount domain...")
-        base_subdomain = generate_subaccount_domain(company_name, prefix=prefix, root_subdomain='safetynow')
-        logger.info(f"Generated base subdomain: {base_subdomain}")
-        
-        if not base_subdomain:
-            logger.error("✗ Failed to generate subaccount domain from company name")
-            return JsonResponse({'error': 'Failed to generate subaccount domain from company name'}, status=400)
-        
-        # Try to create subaccount, handle duplicates by adding -1, -2, etc.
-        logger.info("Step 8: Creating Bridge subaccount...")
+        # Step 7/8: Reuse existing company subaccount across prefixes when possible
+        logger.info("Step 7: Resolving Bridge subaccount (reuse across OHSI/HRI/ILT if exists)...")
         subaccount = None
-        subaccount_subdomain = base_subdomain
-        attempt = 0
-        max_attempts = 10
-        
-        while attempt < max_attempts:
+        subaccount_subdomain = None
+        subaccount_reused = False
+
+        reused_id, reused_sub = find_existing_subaccount_for_company(
+            bridge_api,
+            company_name=company_name,
+            preferred_prefix=prefix,
+            email=email,
+        )
+        if reused_id and reused_sub:
+            subaccount_subdomain = reused_id
+            subaccount = reused_sub
+            subaccount_reused = True
+            logger.info(f"✓ Reusing existing company subaccount: {subaccount_subdomain}")
+        else:
+            base_subdomain = generate_subaccount_domain(
+                company_name, prefix=prefix, root_subdomain='safetynow'
+            )
+            logger.info(f"Generated base subdomain: {base_subdomain}")
+            if not base_subdomain:
+                logger.error("✗ Failed to generate subaccount domain from company name")
+                return JsonResponse(
+                    {'error': 'Failed to generate subaccount domain from company name'},
+                    status=400,
+                )
+
+            logger.info("Step 8: Creating Bridge subaccount...")
+            subaccount_subdomain = base_subdomain
+            subaccount_name = f"{prefix.upper()} - {company_name}"
             try:
-                logger.info(f"Attempt {attempt + 1}/{max_attempts}: Trying to create subaccount: {subaccount_subdomain}")
-                # Create subaccount name with prefix: "{prefix} - {Company Name}"
-                # Example: "ohsi - TestAdrianov" or "hri - TestAdrianov"
-                subaccount_name = f"{prefix.upper()} - {company_name}"
-                logger.info(f"Subaccount name: {subaccount_name}")
-                
                 subaccount = bridge_api.create_subaccount(
                     subdomain=subaccount_subdomain,
-                    name=subaccount_name
+                    name=subaccount_name,
                 )
                 logger.info(f"✓ Successfully created Bridge subaccount: {subaccount_subdomain}")
                 logger.info(f"Subaccount ID: {subaccount.get('id') if subaccount else 'N/A'}")
-                break
             except BridgeSubaccountExists:
-                # Subaccount exists, try with number suffix
-                attempt += 1
-                logger.warning(f"Subaccount {subaccount_subdomain} already exists")
-                if attempt >= max_attempts:
-                    logger.error(f"✗ Failed after {max_attempts} attempts - too many duplicates")
-                    return JsonResponse({
-                        'error': f'Failed to create subaccount: too many duplicates of {base_subdomain}'
-                    }, status=409)
-                
-                # Try with -1, -2, etc.
-                # Remove -safetynow, add number, add -safetynow back
-                base_without_suffix = base_subdomain.replace('-safetynow', '')
-                subaccount_subdomain = f"{base_without_suffix}-{attempt}-safetynow"
-                logger.info(f"Trying with suffix -{attempt}: {subaccount_subdomain}")
+                # Same-prefix race: reuse existing — do NOT create -1/-2 duplicates
+                logger.warning(
+                    f"Subaccount {subaccount_subdomain} already exists — reusing instead of suffix"
+                )
+                subaccount = bridge_api.get_subaccount(subaccount_subdomain)
+                subaccount_reused = True
             except BridgeAPIError as e:
                 logger.error(f"✗ Bridge API error creating subaccount: {str(e)}")
                 return JsonResponse({
                     'error': f'Failed to create Bridge subaccount: {str(e)}'
                 }, status=500)
-        
-        if not subaccount:
-            logger.error("✗ Failed to create subaccount after all attempts")
-            return JsonResponse({'error': 'Failed to create subaccount after multiple attempts'}, status=500)
+
+        if not subaccount or not subaccount_subdomain:
+            logger.error("✗ Failed to resolve/create Bridge subaccount")
+            return JsonResponse({'error': 'Failed to resolve/create Bridge subaccount'}, status=500)
+        if subaccount_reused:
+            logger.info(f"Subaccount reuse path for {email} → {subaccount_subdomain}")
         
         # Configure SSO automatically
         logger.info("Step 9: Configuring SSO for subaccount...")

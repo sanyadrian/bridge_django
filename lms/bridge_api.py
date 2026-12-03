@@ -578,6 +578,23 @@ class BridgeAPI:
             return None
         except BridgeAPIError:
             return None
+
+    def search_subaccounts(self, search_term, limit=50):
+        """
+        Search Bridge subaccounts by name/subdomain fragment.
+        Returns a list of subaccount dicts (may be empty).
+        """
+        term = (search_term or '').strip()
+        if not term:
+            return []
+        try:
+            response = self._request('get', 'admin/sub_accounts', params={
+                'limit': limit,
+                'search': term,
+            }, timeout=30)
+            return list(response.get('sub_accounts') or [])
+        except BridgeAPIError:
+            return []
     
     def create_subaccount(self, subdomain, name):
         """
@@ -600,7 +617,18 @@ class BridgeAPI:
                 'admin/sub_accounts',
                 json={'sub_account': {'subdomain': subdomain, 'name': name}}
             )
-            return response.get('sub_accounts', [{}])[0]
+            created = (response or {}).get('sub_accounts') or []
+            if not created:
+                raise BridgeAPIError(
+                    f"Bridge API returned empty sub_accounts when creating '{subdomain}' "
+                    f"(response keys: {list((response or {}).keys())})"
+                )
+            subaccount = created[0] or {}
+            if not subaccount.get('id') or not subaccount.get('subdomain'):
+                raise BridgeAPIError(
+                    f"Bridge API returned incomplete subaccount for '{subdomain}': {subaccount}"
+                )
+            return subaccount
         except BridgeSubaccountExists:
             # If it exists, return the existing one
             existing = self.get_subaccount(subdomain)
